@@ -1,0 +1,35 @@
+{
+  "name": "proxy-toggle",
+  "version": "1.0.0",
+  "description": "Toggle HTTP(S) proxy env vars per terminal session (bash/zsh), with no_proxy exceptions",
+  "bin": {
+    "proxy-toggle": "bin/proxy-toggle.js"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=14"
+  },
+  "keywords": [
+    "proxy",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "cli",
+    "shell",
+    "bash",
+    "zsh"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/samsonavakyan/proxy-toggle.git"
+  },
+  "homepage": "https://github.com/samsonavakyan/proxy-toggle#readme",
+  "bugs": {
+    "url": "https://github.com/samsonavakyan/proxy-toggle/issues"
+  }
+}

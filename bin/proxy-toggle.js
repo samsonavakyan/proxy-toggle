@@ -1,0 +1,267 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const HOME = os.homedir();
+const CONFIG_PATH = path.join(HOME, '.proxy-togglerc');
+const START_MARKER = '# >>> proxy-toggle managed block >>>';
+const END_MARKER = '# <<< proxy-toggle managed block <<<';
+
+const SHELL_RC_FILES = {
+  bash: '.bashrc',
+  zsh: '.zshrc',
+};
+
+function parseArgs(argv) {
+  const args = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const eqIdx = a.indexOf('=');
+      if (eqIdx !== -1) {
+        args[a.slice(2, eqIdx)] = a.slice(eqIdx + 1);
+        continue;
+      }
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        args[key] = true;
+      } else {
+        args[key] = next;
+        i++;
+      }
+    } else {
+      args._.push(a);
+    }
+  }
+  return args;
+}
+
+// POSIX single-quoting: nothing inside '...' is interpreted, so this is safe
+// against injection regardless of $, ", `, \ in the value. A literal ' can't
+// appear inside single quotes, so it's closed, escaped, and reopened: '\''
+function shQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+// Flags without a value parse to `true` (see parseArgs); treat that the same
+// as "not provided" so callers get a plain string or the fallback.
+function stringArg(args, key, fallback) {
+  const value = args[key];
+  return value && value !== true ? value : fallback;
+}
+
+function resolveShells(shellArg) {
+  if (!shellArg || shellArg === 'both') return ['bash', 'zsh'];
+  if (shellArg === 'bash' || shellArg === 'zsh') return [shellArg];
+  throw new Error(`Unknown shell: ${shellArg}. Allowed: bash, zsh, both`);
+}
+
+function rcPathFor(shell) {
+  return path.join(HOME, SHELL_RC_FILES[shell]);
+}
+
+function buildBlock(autostart) {
+  const autostartLine = autostart
+    ? 'proxy-on'
+    : '# proxy-on  # autostart disabled (see proxy-toggle init --no-autostart)';
+
+  return `${START_MARKER}
+[ -f "$HOME/.proxy-togglerc" ] && source "$HOME/.proxy-togglerc"
+
+proxy-on() {
+  if [ -z "$PROXY_TOGGLE_URL" ]; then
+    echo "proxy-toggle: proxy not configured, run: proxy-toggle init --url <url>" >&2
+    return 1
+  fi
+  export HTTP_PROXY="$PROXY_TOGGLE_URL" HTTPS_PROXY="$PROXY_TOGGLE_URL"
+  export http_proxy="$PROXY_TOGGLE_URL" https_proxy="$PROXY_TOGGLE_URL"
+  if [ -n "$PROXY_TOGGLE_NO_PROXY" ]; then
+    export NO_PROXY="$PROXY_TOGGLE_NO_PROXY" no_proxy="$PROXY_TOGGLE_NO_PROXY"
+  fi
+  echo "proxy on: $PROXY_TOGGLE_URL"
+}
+
+proxy-off() {
+  unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy
+  echo "proxy off"
+}
+
+proxy-status() {
+  if [ -n "$http_proxy" ]; then
+    echo "proxy on: $http_proxy"
+  else
+    echo "proxy off"
+  fi
+}
+
+${autostartLine}
+${END_MARKER}
+`;
+}
+
+function upsertBlock(rcPath, block) {
+  let content = fs.existsSync(rcPath) ? fs.readFileSync(rcPath, 'utf8') : '';
+  const startIdx = content.indexOf(START_MARKER);
+  const endIdx = content.indexOf(END_MARKER);
+  if (startIdx !== -1) {
+    // If END_MARKER is missing or precedes START_MARKER, the previous block
+    // is corrupted (e.g. hand-edited) — replace everything from START_MARKER
+    // to end of file rather than appending a second block on top of it.
+    const tailStart = endIdx > startIdx ? endIdx + END_MARKER.length : content.length;
+    content = content.slice(0, startIdx) + block + content.slice(tailStart);
+  } else {
+    if (content.length && !content.endsWith('\n')) content += '\n';
+    content += '\n' + block;
+  }
+  fs.writeFileSync(rcPath, content);
+}
+
+function removeBlock(rcPath) {
+  if (!fs.existsSync(rcPath)) return false;
+  const content = fs.readFileSync(rcPath, 'utf8');
+  const startIdx = content.indexOf(START_MARKER);
+  const endIdx = content.indexOf(END_MARKER);
+  if (startIdx === -1 || endIdx === -1) return false;
+  // Only collapse blank lines directly around the removed block, leave the
+  // rest of the user's rc file formatting untouched.
+  const before = content.slice(0, startIdx).replace(/\n+$/, '\n');
+  const after = content.slice(endIdx + END_MARKER.length).replace(/^\n+/, '\n');
+  fs.writeFileSync(rcPath, before + after);
+  return true;
+}
+
+function cmdInit(args) {
+  const url = stringArg(args, 'url', null);
+  if (!url) {
+    console.error('--url is required, e.g.: proxy-toggle init --url http://proxy.local:8080');
+    process.exit(1);
+  }
+  if (!/^https?:\/\/.+/i.test(url)) {
+    console.error(`--url must start with http:// or https://, got: ${url}`);
+    process.exit(1);
+  }
+  const noProxy = stringArg(args, 'no-proxy', '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .join(',');
+  const autostart = !('no-autostart' in args);
+  const shells = resolveShells(stringArg(args, 'shell', null));
+
+  const configContent = `# generated by proxy-toggle init ${new Date().toISOString()}
+PROXY_TOGGLE_URL=${shQuote(url)}
+PROXY_TOGGLE_NO_PROXY=${shQuote(noProxy)}
+`;
+  // mode is set via chmodSync (not the writeFileSync option) because the option
+  // is ignored when the file already exists
+  fs.writeFileSync(CONFIG_PATH, configContent);
+  fs.chmodSync(CONFIG_PATH, 0o600);
+  console.log(`Config written: ${CONFIG_PATH}`);
+
+  const block = buildBlock(autostart);
+  for (const shell of shells) {
+    const rcPath = rcPathFor(shell);
+    upsertBlock(rcPath, block);
+    console.log(`Updated: ${rcPath}`);
+  }
+
+  console.log('\nApply in the current session:');
+  for (const shell of shells) {
+    console.log(`  source ~/${SHELL_RC_FILES[shell]}`);
+  }
+  console.log(
+    '\nNew tabs will start with the proxy ' +
+      (autostart
+        ? 'enabled automatically (proxy-off to disable in a specific session).'
+        : 'disabled by default (proxy-on to enable in a specific session).')
+  );
+}
+
+function cmdUninstall(args) {
+  const shells = resolveShells(stringArg(args, 'shell', null));
+  let removedAny = false;
+  for (const shell of shells) {
+    const rcPath = rcPathFor(shell);
+    if (removeBlock(rcPath)) {
+      console.log(`Removed from: ${rcPath}`);
+      removedAny = true;
+    }
+  }
+  if (!removedAny) {
+    console.log('No managed block found in the given rc files.');
+  }
+  if (args['keep-config']) {
+    console.log(`Config kept: ${CONFIG_PATH}`);
+  } else if (fs.existsSync(CONFIG_PATH)) {
+    fs.unlinkSync(CONFIG_PATH);
+    console.log(`Config removed: ${CONFIG_PATH}`);
+  }
+}
+
+function cmdConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) {
+    console.log('Not configured yet. Run: proxy-toggle init --url <url>');
+    return;
+  }
+  console.log(fs.readFileSync(CONFIG_PATH, 'utf8'));
+}
+
+function printHelp() {
+  console.log(`proxy-toggle — toggle HTTP(S) proxy in the terminal (bash/zsh)
+
+Usage:
+  proxy-toggle init --url <url> [--no-proxy <list>] [--shell bash|zsh|both] [--no-autostart]
+  proxy-toggle uninstall [--shell bash|zsh|both] [--keep-config]
+  proxy-toggle config       show the saved proxy URL and no_proxy list
+  proxy-toggle --version    print the installed version
+
+After init, these functions are available in new tabs:
+  proxy-on      enable the proxy in the current session
+  proxy-off     disable the proxy in the current session
+  proxy-status  show whether the proxy is on/off in THIS session
+                (unlike "proxy-toggle config", which shows what's saved,
+                regardless of whether it's currently applied)
+`);
+}
+
+function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0];
+  const args = parseArgs(argv.slice(1));
+
+  try {
+    switch (cmd) {
+      case 'init':
+        cmdInit(args);
+        break;
+      case 'uninstall':
+        cmdUninstall(args);
+        break;
+      case 'config':
+        cmdConfig();
+        break;
+      case '--version':
+      case '-v':
+        console.log(require('../package.json').version);
+        break;
+      case '--help':
+      case '-h':
+      case undefined:
+        printHelp();
+        break;
+      default:
+        console.error(`Unknown command: ${cmd}`);
+        printHelp();
+        process.exit(1);
+    }
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+}
+
+main();
