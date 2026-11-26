@@ -1,7 +1,7 @@
 {
   "name": "proxy-toggle",
   "version": "1.0.0",
-  "description": "Toggle HTTP(S) proxy env vars per terminal session (bash/zsh), with no_proxy exceptions",
+  "description": "Toggle HTTP(S) proxy env vars per terminal session (bash/zsh), with no_proxy exceptions, and open Chromium browsers through the same proxy",
   "bin": {
     "proxy-toggle": "bin/proxy-toggle.js"
   },
@@ -21,7 +21,10 @@
     "cli",
     "shell",
     "bash",
-    "zsh"
+    "zsh",
+    "browser",
+    "chrome",
+    "chromium"
   ],
   "license": "MIT",
   "repository": {

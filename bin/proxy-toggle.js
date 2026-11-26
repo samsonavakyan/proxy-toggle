@@ -4,9 +4,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawn, spawnSync } = require('child_process');
 
 const HOME = os.homedir();
 const CONFIG_PATH = path.join(HOME, '.proxy-togglerc');
+const BROWSER_PROFILES_DIR = path.join(HOME, '.proxy-toggle', 'browsers');
+const LSREGISTER =
+  '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 const START_MARKER = '# >>> proxy-toggle managed block >>>';
 const END_MARKER = '# <<< proxy-toggle managed block <<<';
 
@@ -14,6 +18,23 @@ const SHELL_RC_FILES = {
   bash: '.bashrc',
   zsh: '.zshrc',
 };
+
+// Chromium-based browsers: macOS app name and Linux executable. Any other
+// name passed to `browser` is used as-is (app name on macOS, binary on Linux).
+const BROWSERS = {
+  chrome: { mac: 'Google Chrome', linux: 'google-chrome' },
+  canary: { mac: 'Google Chrome Canary', linux: 'google-chrome-unstable' },
+  chromium: { mac: 'Chromium', linux: 'chromium' },
+  edge: { mac: 'Microsoft Edge', linux: 'microsoft-edge' },
+  brave: { mac: 'Brave Browser', linux: 'brave-browser' },
+  vivaldi: { mac: 'Vivaldi', linux: 'vivaldi' },
+  opera: { mac: 'Opera', linux: 'opera' },
+  yandex: { mac: 'Yandex', linux: 'yandex-browser' },
+};
+
+// Flags that never take a value, so a following positional (e.g. a URL)
+// isn't swallowed as their value.
+const BOOLEAN_FLAGS = new Set(['no-autostart', 'keep-config', 'main-profile']);
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -27,7 +48,7 @@ function parseArgs(argv) {
       }
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith('--')) {
+      if (BOOLEAN_FLAGS.has(key) || next === undefined || next.startsWith('--')) {
         args[key] = true;
       } else {
         args[key] = next;
@@ -202,6 +223,228 @@ function cmdUninstall(args) {
   }
 }
 
+// Reads the KEY='value' lines written by cmdInit, undoing shQuote.
+function readConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return null;
+  const config = {};
+  for (const line of fs.readFileSync(CONFIG_PATH, 'utf8').split('\n')) {
+    const match = /^(\w+)=(.*)$/.exec(line);
+    if (!match) continue;
+    let value = match[2];
+    if (value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1).replace(/'\\''/g, "'");
+    }
+    config[match[1]] = value;
+  }
+  return config;
+}
+
+function requireConfig() {
+  const config = readConfig();
+  if (!config || !config.PROXY_TOGGLE_URL) {
+    console.error('Proxy not configured. Run: proxy-toggle init --url <url>');
+    process.exit(1);
+  }
+  return config;
+}
+
+function run(bin, argv) {
+  const result = spawnSync(bin, argv, { encoding: 'utf8' });
+  if (result.status !== 0) {
+    throw new Error(`${bin} failed: ${(result.stderr || result.stdout || '').trim()}`);
+  }
+  return result.stdout;
+}
+
+function proxyFlags(config) {
+  const flags = [`--proxy-server=${config.PROXY_TOGGLE_URL}`];
+  if (config.PROXY_TOGGLE_NO_PROXY) {
+    // Chromium separates bypass rules with ';', no_proxy uses ','
+    flags.push(`--proxy-bypass-list=${config.PROXY_TOGGLE_NO_PROXY.split(',').join(';')}`);
+  }
+  return flags;
+}
+
+// True if the app's main process is running without --proxy-server (e.g.
+// started from the Dock): Chromium then hands new launches over to it, so
+// pages opened through proxy-toggle bypass the proxy.
+function runsWithoutProxy(app) {
+  const mainProcesses = run('ps', ['-axo', 'args='])
+    .split('\n')
+    .filter((line) => line.includes(`/${app}.app/Contents/MacOS/`) && !line.includes('--type='));
+  return mainProcesses.length > 0 && !mainProcesses.some((line) => line.includes('--proxy-server='));
+}
+
+function cmdBrowser(args) {
+  const name = args._[0];
+  if (!name) {
+    console.error(`Browser name is required: proxy-toggle browser <${Object.keys(BROWSERS).join('|')}|app name>`);
+    process.exit(1);
+  }
+  const config = requireConfig();
+  const known = BROWSERS[name.toLowerCase()];
+  const urls = args._.slice(1);
+
+  // Chromium allows one process per profile and hands a second launch over to
+  // the running one, which keeps the proxy it was started with. A separate
+  // profile avoids that; --main-profile uses the browser's own profiles and
+  // relies on the browser being started only through proxy-toggle.
+  const flags = proxyFlags(config);
+  let profileDir = null;
+  if (!args['main-profile']) {
+    const defaultDir = path.join(BROWSER_PROFILES_DIR, name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-'));
+    profileDir = stringArg(args, 'profile-dir', defaultDir);
+    flags.unshift(`--user-data-dir=${profileDir}`);
+  }
+  if (/^https?:\/\/[^/]*@/i.test(config.PROXY_TOGGLE_URL)) {
+    console.warn('Note: Chromium ignores credentials in --proxy-server, it will ask for them in a dialog.');
+  }
+
+  if (process.platform === 'darwin') {
+    const app = known ? known.mac : name;
+    if (!profileDir && runsWithoutProxy(app)) {
+      console.warn(`Warning: ${app} is already running without the proxy, the page will open there unproxied.`);
+    }
+    // -n: start a new process even if the app is running (see above for what
+    // Chromium does with it)
+    const result = spawnSync('open', ['-na', app, '--args', ...flags, ...urls], { stdio: 'inherit' });
+    if (result.status !== 0) {
+      console.error(`Failed to launch "${app}". Is it installed?`);
+      process.exit(1);
+    }
+  } else {
+    const bin = known ? known.linux : name;
+    const child = spawn(bin, [...flags, ...urls], { detached: true, stdio: 'ignore' });
+    child.on('error', (err) => {
+      console.error(`Failed to launch "${bin}": ${err.message}`);
+      process.exit(1);
+    });
+    child.unref();
+  }
+  console.log(`Launched ${name} via ${config.PROXY_TOGGLE_URL}`);
+  console.log(`Profile: ${profileDir || 'main'}`);
+}
+
+// AppleScript app that forwards every link (`open location`) or file (`open`)
+// it receives, and a plain launch (`run`), to the given shell command.
+function buildForwardingApp(appPath, appName, command, iconSource) {
+  const asQuote = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  const script = `on run
+  do shell script ${asQuote(command)}
+end run
+
+on open location theURL
+  do shell script ${asQuote(command + ' ')} & quoted form of theURL
+end open location
+
+on open theFiles
+  repeat with f in theFiles
+    do shell script ${asQuote(command + ' ')} & quoted form of ("file://" & POSIX path of f)
+  end repeat
+end open
+`;
+  const scriptPath = path.join(os.tmpdir(), `proxy-toggle-${process.pid}.applescript`);
+  fs.writeFileSync(scriptPath, script);
+  fs.mkdirSync(path.dirname(appPath), { recursive: true });
+  fs.rmSync(appPath, { recursive: true, force: true });
+  try {
+    run('osacompile', ['-o', appPath, scriptPath]);
+  } finally {
+    fs.unlinkSync(scriptPath);
+  }
+
+  // Declaring http/https and HTML is what makes macOS list it as a browser
+  const plist = path.join(appPath, 'Contents', 'Info.plist');
+  const plutil = (...argv) => run('plutil', [...argv, plist]);
+  const slug = appName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  plutil('-replace', 'CFBundleIdentifier', '-string', `local.proxy-toggle.${slug}`);
+  plutil('-replace', 'CFBundleName', '-string', appName);
+  plutil('-replace', 'LSUIElement', '-bool', 'YES'); // no Dock icon of its own
+  plutil('-replace', 'CFBundleURLTypes', '-json',
+    JSON.stringify([{ CFBundleURLName: 'Web site URL', CFBundleURLSchemes: ['http', 'https'] }]));
+  plutil('-replace', 'CFBundleDocumentTypes', '-json',
+    JSON.stringify([{ CFBundleTypeName: 'HTML document', CFBundleTypeRole: 'Viewer',
+      LSItemContentTypes: ['public.html', 'public.xhtml'] }]));
+
+  if (iconSource) {
+    // With an `on open` handler the applet is a "droplet": its icon is
+    // droplet.icns, and Assets.car would take precedence over it
+    const resources = path.join(appPath, 'Contents', 'Resources');
+    fs.copyFileSync(iconSource, path.join(resources, 'droplet.icns'));
+    fs.rmSync(path.join(resources, 'Assets.car'), { force: true });
+    plutil('-remove', 'CFBundleIconName');
+  }
+  // Info.plist changes invalidate the signature osacompile made
+  run('codesign', ['--force', '-s', '-', appPath]);
+  run(LSREGISTER, ['-f', appPath]);
+}
+
+// Asks macOS to make the app the http/https handler (the user confirms in a
+// system dialog). Setting http also switches https and the second call may
+// then report a spurious error, so success is judged by the resulting handlers.
+function setDefaultBrowser(appPath) {
+  const swift = `import AppKit
+let app = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
+let ws = NSWorkspace.shared
+let isDefault = { (scheme: String) in
+  ws.urlForApplication(toOpen: URL(string: scheme + "://example.com")!)?.standardizedFileURL == app
+}
+for scheme in ["http", "https"] where !isDefault(scheme) {
+  var done = false
+  ws.setDefaultApplication(at: app, toOpenURLsWithScheme: scheme) { _ in done = true }
+  while !done { RunLoop.main.run(until: Date() + 0.1) }
+}
+exit(isDefault("http") && isDefault("https") ? 0 : 1)
+`;
+  const swiftPath = path.join(os.tmpdir(), `proxy-toggle-${process.pid}.swift`);
+  fs.writeFileSync(swiftPath, swift);
+  try {
+    return spawnSync('swift', [swiftPath, appPath], { stdio: 'inherit' }).status === 0;
+  } finally {
+    fs.unlinkSync(swiftPath);
+  }
+}
+
+function cmdDefaultBrowser(args) {
+  if (process.platform !== 'darwin') {
+    console.error('default-browser is only supported on macOS.');
+    process.exit(1);
+  }
+  const name = (args._[0] || '').toLowerCase();
+  const known = BROWSERS[name];
+  if (!known) {
+    console.error(`Browser name is required: proxy-toggle default-browser <${Object.keys(BROWSERS).join('|')}>`);
+    process.exit(1);
+  }
+  const config = requireConfig();
+  const target = `/Applications/${known.mac}.app`;
+  if (!fs.existsSync(target)) {
+    console.error(`${target} not found.`);
+    process.exit(1);
+  }
+
+  const appName = stringArg(args, 'name', `${known.mac} Proxy`);
+  const appPath = path.join(HOME, 'Applications', `${appName}.app`);
+  // Absolute paths: the app runs without the shell's PATH (nvm etc.)
+  const command = [process.execPath, fs.realpathSync(__filename), 'browser', name, '--main-profile']
+    .map(shQuote)
+    .join(' ');
+  const iconFile = run('defaults', ['read', `${target}/Contents/Info`, 'CFBundleIconFile']).trim();
+  const iconSource = iconFile && `${target}/Contents/Resources/${iconFile.replace(/(\.icns)?$/, '.icns')}`;
+
+  buildForwardingApp(appPath, appName, command, iconSource);
+  console.log(`Created: ${appPath}`);
+  if (setDefaultBrowser(appPath)) {
+    console.log(`Default browser: ${appName}`);
+  } else {
+    console.log('Could not set it automatically. Choose it in System Settings → Desktop & Dock → Default web browser.');
+  }
+  console.log(`
+Links now open in ${known.mac} through ${config.PROXY_TOGGLE_URL}.
+Start ${known.mac} only through "${appName}" (e.g. put it in the Dock instead of ${known.mac}):
+started directly, it runs without the proxy, and so do the links opened while it runs.`);
+}
+
 function cmdConfig() {
   if (!fs.existsSync(CONFIG_PATH)) {
     console.log('Not configured yet. Run: proxy-toggle init --url <url>');
@@ -211,11 +454,17 @@ function cmdConfig() {
 }
 
 function printHelp() {
-  console.log(`proxy-toggle — toggle HTTP(S) proxy in the terminal (bash/zsh)
+  console.log(`proxy-toggle — toggle HTTP(S) proxy in the terminal (bash/zsh) and Chromium browsers
 
 Usage:
   proxy-toggle init --url <url> [--no-proxy <list>] [--shell bash|zsh|both] [--no-autostart]
   proxy-toggle uninstall [--shell bash|zsh|both] [--keep-config]
+  proxy-toggle browser <name> [url...] [--profile-dir <dir> | --main-profile]
+                            open a Chromium-based browser through the saved proxy
+                            (${Object.keys(BROWSERS).join(', ')}, or an app name)
+  proxy-toggle default-browser <name> [--name <app name>]
+                            macOS: make an app that opens every link in <name>
+                            through the proxy the default browser
   proxy-toggle config       show the saved proxy URL and no_proxy list
   proxy-toggle --version    print the installed version
 
@@ -243,6 +492,12 @@ function main() {
         break;
       case 'config':
         cmdConfig();
+        break;
+      case 'browser':
+        cmdBrowser(args);
+        break;
+      case 'default-browser':
+        cmdDefaultBrowser(args);
         break;
       case '--version':
       case '-v':
