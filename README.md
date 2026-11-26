@@ -52,7 +52,7 @@ proxy-toggle browser "Arc"                        # any other app name (macOS) o
 It reads `~/.proxy-togglerc` and starts the browser (`open -na <App> --args ...` on macOS, the executable on Linux) with Chromium flags:
 
 - `--proxy-server=<url>`: the browser's traffic goes through the proxy instead of the system proxy;
-- `--proxy-bypass-list=<list>`: the `no_proxy` exceptions, with `,` replaced by `;` (Chromium's separator);
+- `--proxy-bypass-list=<list>`: the `no_proxy` exceptions, separated by `;` (Chromium's separator). In Chromium, `example.com` matches only that host, while in `no_proxy` it also covers subdomains, so each domain is passed as `example.com;*.example.com`;
 - `--user-data-dir=~/.proxy-toggle/browsers/<name>`: a separate profile (`--profile-dir <dir>` to change it).
 
 Chromium runs one process per profile: launching a browser whose profile is already open just hands the URLs over to the running process, which keeps the proxy settings it was started with. The separate profile avoids that, so the proxied browser runs next to your regular one (a second Dock icon on macOS). It starts empty — no bookmarks, extensions or logins — and keeps what you set up there.

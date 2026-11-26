@@ -259,8 +259,16 @@ function run(bin, argv) {
 function proxyFlags(config) {
   const flags = [`--proxy-server=${config.PROXY_TOGGLE_URL}`];
   if (config.PROXY_TOGGLE_NO_PROXY) {
-    // Chromium separates bypass rules with ';', no_proxy uses ','
-    flags.push(`--proxy-bypass-list=${config.PROXY_TOGGLE_NO_PROXY.split(',').join(';')}`);
+    // Chromium separates bypass rules with ';', no_proxy uses ','. A bare
+    // hostname in no_proxy also covers its subdomains, in Chromium only the
+    // host itself, so each one gets a '*.' rule as well.
+    const rules = config.PROXY_TOGGLE_NO_PROXY.split(',').map((s) => s.trim()).filter(Boolean)
+      .flatMap((rule) => {
+        if (rule.startsWith('.')) return [rule.slice(1), `*${rule}`];
+        if (rule.includes('*') || rule.includes('/') || /^[\d.]+$/.test(rule) || rule.startsWith('[')) return [rule];
+        return [rule, `*.${rule}`];
+      });
+    flags.push(`--proxy-bypass-list=${rules.join(';')}`);
   }
   return flags;
 }
