@@ -285,15 +285,17 @@ function proxyFlags(config) {
   return flags;
 }
 
-// True if the app's main process is running without --proxy-server (e.g.
-// started from the Dock): Chromium then hands new launches over to it, so
-// pages opened through proxy-toggle bypass the proxy.
-function runsWithoutProxy(app) {
+// State of the app's main process: 'stopped', 'proxied', or 'unproxied' (e.g.
+// started from the Dock). Chromium hands new launches over to a running
+// process, which keeps the proxy settings it was started with.
+function runState(app) {
   const mainProcesses = run('ps', ['-axo', 'args='])
     .split('\n')
     .filter((line) => line.includes(`/${app}.app/Contents/MacOS/`) && !line.includes('--type='));
-  return mainProcesses.length > 0 &&
-    !mainProcesses.some((line) => line.includes('--proxy-server=') || line.includes('--proxy-pac-url='));
+  if (mainProcesses.length === 0) return 'stopped';
+  return mainProcesses.some((line) => line.includes('--proxy-server=') || line.includes('--proxy-pac-url='))
+    ? 'proxied'
+    : 'unproxied';
 }
 
 function cmdBrowser(args) {
@@ -323,12 +325,19 @@ function cmdBrowser(args) {
 
   if (process.platform === 'darwin') {
     const app = known ? known.mac : name;
-    if (!profileDir && runsWithoutProxy(app)) {
+    const state = profileDir ? null : runState(app);
+    if (state === 'unproxied') {
       console.warn(`Warning: ${app} is already running without the proxy, the page will open there unproxied.`);
     }
-    // -n: start a new process even if the app is running (see above for what
-    // Chromium does with it)
-    const result = spawnSync('open', ['-na', app, '--args', ...flags, ...urls], { stdio: 'inherit' });
+    // Main profile already running with the proxy: just hand the URLs over, as
+    // a regular click would. `open -n` would start a second process that only
+    // forwards them and exits, which flashes a second Dock icon on every link.
+    // Otherwise -n starts a new process even if the app is running (with a
+    // separate profile that is the proxied instance).
+    const openArgs = state === 'proxied'
+      ? ['-a', app, ...urls]
+      : ['-na', app, '--args', ...flags, ...urls];
+    const result = spawnSync('open', openArgs, { stdio: 'inherit' });
     if (result.status !== 0) {
       console.error(`Failed to launch "${app}". Is it installed?`);
       process.exit(1);
