@@ -36,6 +36,7 @@ By default the proxy is enabled automatically when a new session starts (the `pr
 | `--no-proxy <list>` | comma-separated exception list (optional) |
 | `--shell bash\|zsh\|both` | which rc files to update (default `both`) |
 | `--no-autostart` | don't enable the proxy automatically on new sessions |
+| `--pac <file>` | PAC file for the browser instead of the single proxy (terminal still uses `--url`) |
 
 Re-running `init` is safe — the managed block in the rc file is marked and fully rewritten in place; the rest of the file is left untouched.
 
@@ -54,6 +55,16 @@ It reads `~/.proxy-togglerc` and starts the browser (`open -na <App> --args ...`
 - `--proxy-server=<url>`: the browser's traffic goes through the proxy instead of the system proxy;
 - `--proxy-bypass-list=<list>`: the `no_proxy` exceptions, separated by `;` (Chromium's separator). In Chromium, `example.com` matches only that host, while in `no_proxy` it also covers subdomains, so each domain is passed as `example.com;*.example.com`;
 - `--user-data-dir=~/.proxy-toggle/browsers/<name>`: a separate profile (`--profile-dir <dir>` to change it).
+
+With `--pac <file>` in `init`, the browser gets `--proxy-pac-url` instead of the first two flags: the PAC file decides per URL which proxy to use, or `DIRECT`. It is read at launch and passed inline as a `data:` URL, so no web server is needed; after editing it, relaunch the browser. Example: send AI services through one proxy, blocked sites through another, everything else direct:
+
+```js
+function FindProxyForURL(url, host) {
+  if (dnsDomainIs(host, "claude.ai") || dnsDomainIs(host, "chatgpt.com")) return "PROXY 10.0.0.1:2080";
+  if (dnsDomainIs(host, "instagram.com")) return "PROXY 10.0.0.1:2090";
+  return "DIRECT";
+}
+```
 
 Chromium runs one process per profile: launching a browser whose profile is already open just hands the URLs over to the running process, which keeps the proxy settings it was started with. The separate profile avoids that, so the proxied browser runs next to your regular one (a second Dock icon on macOS). It starts empty — no bookmarks, extensions or logins — and keeps what you set up there.
 
